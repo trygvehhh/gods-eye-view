@@ -13,13 +13,34 @@ export const EMODNET_WFS_URL =
 export const EMODNET_PAGE_URL =
   'https://emodnet.ec.europa.eu/en/human-activities';
 
-const SHIPWRECK_SOURCES = Object.freeze(['emodnet', 'wikidata']);
+/**
+ * Kartverket "Vrak og hefter i sjøkart" (CC BY 4.0): every wreck charted in
+ * Norway's nautical charts, the coast, the Norwegian Sea and Svalbard.
+ */
+export const KARTVERKET_DATASET_UUID = 'a5821b74-096d-4923-aa3c-387cfa0e6218';
+/** Landing page shown for a Kartverket wreck, which has no page of its own. */
+export const KARTVERKET_PAGE_URL = `https://kartkatalog.geonorge.no/metadata/${KARTVERKET_DATASET_UUID}`;
+
+/** Riksantikvaren's public heritage search, for a site without its own page. */
+export const KULTURMINNESOK_PAGE_URL = 'https://kulturminnesok.no/';
+/** Riksantikvaren's site pages, the only links a heritage record may carry. */
+const KULTURMINNESOK_URL =
+  /^https:\/\/kulturminnesok\.no\/ra\/lokalitet\/\d{1,9}$/;
+
+export const SHIPWRECK_SOURCES = Object.freeze([
+  'emodnet',
+  'wikidata',
+  'kartverket',
+  'riksantikvaren',
+]);
 
 /**
  * Wikidata (CC0): shipwreck items that have at least one Wikipedia article,
  * so the worldwide set stays to notable wrecks and skips bulk register
- * imports, plus sinking events ("sinking of the RMS Titanic"), which are where
- * Wikidata keeps the death toll. Dates, the end of service (P576) included,
+ * imports; ships that are not shipwreck items but record a shipwrecking
+ * (P793 Q906512), placed where the event says they sank, else at the ship's
+ * own coordinate; and sinking events ("sinking of the RMS Titanic"), which are
+ * where Wikidata keeps the death toll. Dates, the end of service (P576) included,
  * come with their precision so a month-precise date is not shown as the 1st.
  * Only ship and event facts are read: no items about people.
  */
@@ -31,6 +52,18 @@ export const WIKIDATA_QUERY = `SELECT ?item ?itemLabel ?itemDescription ?coord ?
     OPTIONAL { ?item p:P576 [ a wikibase:BestRank ; psv:P576 [ wikibase:timeValue ?end ; wikibase:timePrecision ?endPrecision ] ] }
     OPTIONAL { ?item wdt:P31 ?type . FILTER(?type != wd:Q852190) }
   } UNION {
+    ?item p:P793 ?shipwrecking ; wikibase:sitelinks ?links .
+    ?shipwrecking ps:P793 wd:Q906512 .
+    FILTER(?links > 0)
+    FILTER NOT EXISTS { ?item wdt:P31/wdt:P279* wd:Q852190 }
+    OPTIONAL { ?shipwrecking pq:P625 ?sankAt }
+    OPTIONAL { ?item wdt:P625 ?itemAt }
+    BIND(COALESCE(?sankAt, ?itemAt) AS ?coord)
+    FILTER(BOUND(?coord))
+    OPTIONAL { ?shipwrecking pqv:P585 [ wikibase:timeValue ?sunk ; wikibase:timePrecision ?sunkPrecision ] }
+    OPTIONAL { ?item p:P576 [ a wikibase:BestRank ; psv:P576 [ wikibase:timeValue ?end ; wikibase:timePrecision ?endPrecision ] ] }
+    OPTIONAL { ?item wdt:P31 ?type }
+  } UNION {
     ?item wdt:P31/wdt:P279* wd:Q906512 ; wdt:P625 ?coord .
     BIND("event" AS ?event)
     OPTIONAL { ?item p:P585/psv:P585 [ wikibase:timeValue ?sunk ; wikibase:timePrecision ?sunkPrecision ] }
@@ -38,7 +71,7 @@ export const WIKIDATA_QUERY = `SELECT ?item ?itemLabel ?itemDescription ?coord ?
   }
   OPTIONAL { ?item wdt:P1120 ?deaths }
   OPTIONAL { ?enwiki schema:about ?item ; schema:isPartOf <https://en.wikipedia.org/> }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul,fr,de,es,it,pt,ru,uk,ja,zh,ar". }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul,fr,de,es,it,pt,ru,uk,ja,zh,ar,nb,nn,sv,da,fi". }
 }`;
 
 const MAX_TEXT = 160;
@@ -368,19 +401,107 @@ function nameKey(name) {
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\b(wreck|sinking|loss|disaster|of)\b/g, ' ')
     .replace(
-      /\b(hms|hmt|hmhs|hmas|sms|ss|ms|mv|rms|uss|hm|s\/s|m\/v|the)\b/g,
+      /\b(hms|hmt|hmhs|hmas|sms|ss|ms|mv|rms|uss|hm|ds|s\/s|m\/v|d\/s|m\/s|the)\b/g,
       ' ',
     )
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
 }
 
+/** Same name, or a Wikidata name inside a charted description, this close: one wreck. */
+const CHARTED_TWIN_KM = 10;
+
 /**
- * One list from both sources. A wreck in both (same name, a few km apart)
- * keeps the Wikidata record, which links an article, and takes EMODnet's
- * survey facts (depth, sinking text, year) that Wikidata lacks.
+ * Whether a charted or heritage name (`key`, `padded` with spaces) names this
+ * Wikidata wreck: the same name, or a distinctive Wikidata name (two words or
+ * more, or one of six letters or more) inside a longer description. A short
+ * single word ("Lynx") must match the whole name, so a site that only
+ * mentions it is not taken for that wreck.
  */
-export function mergeShipwreckRecords(emodnet = [], wikidata = []) {
+function sameCharted(wikidataKey, key, padded) {
+  if (wikidataKey === key) return true;
+  const distinctive = wikidataKey.includes(' ') || wikidataKey.length >= 6;
+  return distinctive && padded.includes(` ${wikidataKey} `);
+}
+
+/** Note that a Wikidata record is also listed by another source. */
+function addAlsoIn(record, source) {
+  const known = record.alsoIn ? String(record.alsoIn).split(',') : [];
+  if (!known.includes(source)) known.push(source);
+  record.alsoIn = known.join(',');
+}
+
+/** A charted wreck and a heritage site this close are one wreck, names or not. */
+const SAME_SITE_KM = 0.05;
+/** ...and this close when their names agree. */
+const SAME_NAMED_SITE_KM = 1;
+
+/**
+ * Kartverket's charted wrecks and Riksantikvaren's ship finds list many of
+ * the same wrecks, mostly unnamed on the chart. A pair within 50 m, or within
+ * 1 km when one name is, or contains, the other, is one wreck: the heritage
+ * record is kept (it has a name, protection and a page) and takes the chart's
+ * depth and wreck type. Pairs are taken nearest first, each record once.
+ * @returns {{kartverket: object[], riksantikvaren: object[]}}
+ */
+export function mergeChartedWithHeritage(kartverket = [], riksantikvaren = []) {
+  const keyOf = new Map(
+    [...kartverket, ...riksantikvaren].map((record) => [
+      record,
+      nameKey(record.name),
+    ]),
+  );
+  const namesAgree = (a, b) => {
+    const ka = keyOf.get(a);
+    const kb = keyOf.get(b);
+    if (!ka || !kb) return false;
+    return sameCharted(ka, kb, ` ${kb} `) || sameCharted(kb, ka, ` ${ka} `);
+  };
+  const pairs = [];
+  for (const chart of kartverket)
+    for (const site of riksantikvaren) {
+      // A cheap box first: 1 km is about 0.009 degrees of latitude.
+      if (Math.abs(chart.lat - site.lat) > 0.01) continue;
+      const km = greatCircleKm(chart, site);
+      if (
+        km <= SAME_SITE_KM ||
+        (km <= SAME_NAMED_SITE_KM && namesAgree(chart, site))
+      )
+        pairs.push({ chart, site, km });
+    }
+  pairs.sort((a, b) => a.km - b.km);
+  const usedCharts = new Set();
+  const usedSites = new Set();
+  for (const { chart, site } of pairs) {
+    if (usedCharts.has(chart) || usedSites.has(site)) continue;
+    usedCharts.add(chart);
+    usedSites.add(site);
+    site.name ||= chart.name;
+    site.depth ??= chart.depth;
+    site.notes ||= chart.notes;
+    if (!hasWhen(site) && hasWhen(chart)) takeWhen(site, chart);
+    addAlsoIn(site, 'kartverket');
+  }
+  return {
+    kartverket: kartverket.filter((record) => !usedCharts.has(record)),
+    riksantikvaren,
+  };
+}
+
+/**
+ * One list from every source. A wreck in Wikidata and another source (same
+ * name, a few km apart) keeps the Wikidata record, which links an article,
+ * and takes the survey facts (depth, sinking text, year) that Wikidata lacks.
+ * Kartverket's charts and Riksantikvaren's register often describe a wreck
+ * rather than name it ("most probably SS Douglas, torpedoed in 1916"), so a
+ * Wikidata name found inside theirs, nearby, is the same wreck too.
+ */
+export function mergeShipwreckRecords(
+  emodnet = [],
+  wikidata = [],
+  kartverket = [],
+  riksantikvaren = [],
+) {
   const byName = new Map();
   for (const record of wikidata) {
     const key = nameKey(record.name);
@@ -405,9 +526,170 @@ export function mergeShipwreckRecords(emodnet = [], wikidata = []) {
     twin.positionAccuracy ??= record.positionAccuracy;
     twin.country ||= record.country;
     twin.protected ||= record.protected;
-    twin.alsoIn = 'emodnet';
+    addAlsoIn(twin, 'emodnet');
+  }
+  const named = wikidata
+    .map((record) => ({ record, key: nameKey(record.name) }))
+    .filter(({ key }) => key.length >= 4);
+  const norway = mergeChartedWithHeritage(kartverket, riksantikvaren);
+  for (const list of [norway.kartverket, norway.riksantikvaren]) {
+    // Every name match in range, nearest first; each Wikidata wreck takes at
+    // most one record of each source, so a second site nearby (an anchor, a
+    // neighbouring hull) keeps its own marker.
+    const pairs = [];
+    for (const record of list) {
+      const key = nameKey(record.name);
+      if (!key) continue;
+      const padded = ` ${key} `;
+      for (const candidate of named) {
+        if (!sameCharted(candidate.key, key, padded)) continue;
+        const km = greatCircleKm(candidate.record, record);
+        if (km <= CHARTED_TWIN_KM)
+          pairs.push({ record, twin: candidate.record, km });
+      }
+    }
+    pairs.sort((a, b) => a.km - b.km);
+    const merged = new Set();
+    const taken = new Set();
+    for (const { record, twin } of pairs) {
+      if (merged.has(record) || taken.has(twin)) continue;
+      merged.add(record);
+      taken.add(twin);
+      if (!hasWhen(twin)) takeWhen(twin, record);
+      twin.depth ??= record.depth;
+      twin.protected ||= record.protected;
+      twin.country ||= record.country;
+      addAlsoIn(twin, record.source);
+      // A heritage site that already took a charted wreck brings it along.
+      for (const also of String(record.alsoIn || '').split(','))
+        if (also) addAlsoIn(twin, also);
+    }
+    for (const record of list) if (!merged.has(record)) kept.push(record);
   }
   return [...wikidata, ...kept];
+}
+
+/** Kartverket's wreck types (`vraktype`), as the chart symbols read them. */
+const KARTVERKET_WRECK_TYPES = Object.freeze({
+  farligVrak: 'Dangerous wreck',
+  ikkeFarligVrak: 'Non-dangerous wreck',
+  strandetVrak: 'Stranded wreck',
+  spreddeVrakrester: 'Scattered wreck remains',
+  vrakMedBareSynligMast: 'Wreck showing mast only',
+  vrakMedSynligSkrog: 'Wreck showing hull',
+});
+
+/**
+ * Normalize rows read from Kartverket's wreck GeoPackage (see
+ * server/providers/kartverketWrecks.js). A row is one charted wreck, a point
+ * or an area given by its centre. Charts name few wrecks, and a name is often
+ * a short description ("Shrimp trawler, about 15 m"); it is kept as charted.
+ * @param {object[]} rows `{id, lat, lon, type, nameNo, nameEn, depth}`.
+ * @returns {object[]} Shipwreck records.
+ */
+export function normalizeKartverketRows(rows) {
+  if (!Array.isArray(rows)) return [];
+  const out = [];
+  const ids = new Set();
+  for (const row of rows) {
+    const lat = Number(row?.lat);
+    const lon = Number(row?.lon);
+    if (!validPoint(lat, lon)) continue;
+    const key = clean(String(row.id ?? ''), 80);
+    if (!key) continue;
+    const id = `kartverket:${key}`;
+    if (ids.has(id)) continue;
+    ids.add(id);
+    const name =
+      impersonalText(row.nameEn, 100) || impersonalText(row.nameNo, 100);
+    // A year only when the chart's name gives one ("torpedoed in 1944").
+    const yearMatch = /\b(?:in|i|år|year)\s+(1[5-9]\d\d|20[0-2]\d)\b/i.exec(
+      name || '',
+    );
+    const type = KARTVERKET_WRECK_TYPES[row.type] || null;
+    out.push({
+      id,
+      source: 'kartverket',
+      lat,
+      lon,
+      name,
+      vesselType: null,
+      year: yearMatch ? parseYear(yearMatch[1]) : null,
+      date: null,
+      dating: null,
+      ancient: false,
+      cause: null,
+      notes: type,
+      cargo: null,
+      protected: false,
+      // Charted depth over the wreck, metres below chart datum.
+      depth: positiveNumber(row.depth, 11000),
+      depthQuality: null,
+      positionAccuracy: null,
+      positionNote: null,
+      casualties: null,
+      survivors: null,
+      country: null,
+      originator: null,
+      url: null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Normalize ship-find sites (`lokalitetsart` 20168, "skipsfunn") read from
+ * Riksantikvaren's heritage register (see
+ * server/providers/riksantikvarenWrecks.js). A site's name is most often the
+ * place it lies, sometimes the ship. The register's free text can name
+ * finders and owners, so it is not read. A site marked removed (`FJE`) is no
+ * longer on the seabed and is skipped.
+ * @param {object[]} rows `{id, lat, lon, name, protection, url}`.
+ * @returns {object[]} Shipwreck records.
+ */
+export function normalizeRiksantikvarenRows(rows) {
+  if (!Array.isArray(rows)) return [];
+  const out = [];
+  const ids = new Set();
+  for (const row of rows) {
+    const lat = Number(row?.lat);
+    const lon = Number(row?.lon);
+    if (!validPoint(lat, lon)) continue;
+    if (row.protection === 'FJE') continue;
+    const key = clean(String(row.id ?? ''), 80);
+    if (!key) continue;
+    const id = `riksantikvaren:${key}`;
+    if (ids.has(id)) continue;
+    ids.add(id);
+    const url = linkUrl(row.url);
+    out.push({
+      id,
+      source: 'riksantikvaren',
+      lat,
+      lon,
+      name: impersonalText(row.name, 100),
+      vesselType: null,
+      year: null,
+      date: null,
+      dating: null,
+      ancient: false,
+      cause: null,
+      notes: null,
+      cargo: null,
+      // Automatically protected (ship finds over 100 years old) or by decision.
+      protected: row.protection === 'AUT' || row.protection === 'VED',
+      depth: null,
+      depthQuality: null,
+      positionAccuracy: null,
+      positionNote: null,
+      casualties: null,
+      survivors: null,
+      country: 'Norway',
+      originator: null,
+      url: url && KULTURMINNESOK_URL.test(url) ? url : null,
+    });
+  }
+  return out;
 }
 
 /**
